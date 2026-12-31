@@ -1,0 +1,84 @@
+# Preview deployments (ADR-0013): every pull request from this repository gets a static preview, removed when it closes.
+# It is the only workflow that runs on pull_request, because it builds code that is not yet merged. It holds only the
+# preview key, which can publish and remove previews and nothing else. Forks get no secrets, so they get no preview.
+name: Preview deployment
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository && vars.PREVIEW_HOST != ''
+    runs-on: ubuntu-latest
+    environment: preview
+    timeout-minutes: 20
+    env:
+      PREVIEW_HOST: ${{ vars.PREVIEW_HOST }}
+      PREVIEW_APP: ${{ vars.PREVIEW_APP }}
+      PREVIEW_KNOWN_HOSTS: ${{ vars.PREVIEW_KNOWN_HOSTS }}
+      PREVIEW_BUILD_COMMAND: ${{ vars.PREVIEW_BUILD_COMMAND }}
+      PREVIEW_OUTPUT_DIR: ${{ vars.PREVIEW_OUTPUT_DIR }}
+      SLUG: pr-${{ github.event.pull_request.number }}
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The preview key is not in this step's environment, so installs and the build cannot read it.
+      - name: Build the static site
+        run: |
+          set -Eeuo pipefail
+          npm ci
+          bash -c "${PREVIEW_BUILD_COMMAND:-npm run build}"
+          test -d "$PREVIEW_OUTPUT_DIR"
+
+      - name: Publish the preview
+        env:
+          PREVIEW_KEY: ${{ secrets.DEPLOY_PREVIEW_SSH_KEY }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          # Member names must not start with "./": the gate refuses "." path parts. List the top level, then archive it.
+          (cd "$PREVIEW_OUTPUT_DIR" && find . -mindepth 1 -maxdepth 1 | sed 's#^\./##' > "$RUNNER_TEMP/members" && tar -czf "$RUNNER_TEMP/site.tar.gz" -T "$RUNNER_TEMP/members")
+          printf '%s\n' "$PREVIEW_KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$PREVIEW_KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
+          ssh -i "$RUNNER_TEMP/key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" -T "$PREVIEW_HOST" \
+              "deployx-ci preview-upload $PREVIEW_APP $SLUG" < "$RUNNER_TEMP/site.tar.gz"
+
+  remove:
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository && vars.PREVIEW_HOST != ''
+    runs-on: ubuntu-latest
+    environment: preview
+    timeout-minutes: 10
+    env:
+      PREVIEW_HOST: ${{ vars.PREVIEW_HOST }}
+      PREVIEW_APP: ${{ vars.PREVIEW_APP }}
+      PREVIEW_KNOWN_HOSTS: ${{ vars.PREVIEW_KNOWN_HOSTS }}
+      SLUG: pr-${{ github.event.pull_request.number }}
+      PREVIEW_KEY: ${{ secrets.DEPLOY_PREVIEW_SSH_KEY }}
+    steps:
+      - name: Remove the preview
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          printf '%s\n' "$PREVIEW_KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$PREVIEW_KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
+          ssh -i "$RUNNER_TEMP/key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" -T "$PREVIEW_HOST" \
+              "deployx-ci preview-remove $PREVIEW_APP $SLUG"
